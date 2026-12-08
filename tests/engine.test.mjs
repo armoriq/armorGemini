@@ -148,6 +148,23 @@ test("onBeforeTool (policy-only mode) DENIES when the org policy blocks the call
   });
 });
 
+test("onBeforeTool DENIES when the bundle holds a document the evaluator cannot read", async () => {
+  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock.fn(async () => bundleResponse([
+      { policyId: "p-org", name: "broken", targetType: "org", status: "active", document: { junk: true } }
+    ]));
+    try {
+      const { onBeforeTool } = await loadEngineFresh();
+      const decision = await onBeforeTool({ ...basePayload, tool_name: "read_file", tool_input: { path: "README.md" } });
+      assert.equal(decision.decision, "deny");
+      assert.match(decision.reason, /could not be evaluated/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 test("onBeforeTool (policy-only mode) FATAL deny on 401 auth error", async () => {
   await withEnv({ ARMORIQ_API_KEY: "wrong-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
     const originalFetch = globalThis.fetch;
@@ -300,11 +317,7 @@ test("v0.3 onBeforeTool ALLOWS a tool that is present in the registered plan (an
   try {
     await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_DATA_DIR: dataDir }, async () => {
       const originalFetch = globalThis.fetch;
-      globalThis.fetch = mock.fn(async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({ allowed: true, verdict: "allow" })
-      }));
+      globalThis.fetch = mock.fn(async () => bundleResponse([]));
       try {
         const { onBeforeTool } = await loadEngineFresh();
         const decision = await onBeforeTool({

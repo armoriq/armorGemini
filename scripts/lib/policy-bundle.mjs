@@ -1,23 +1,33 @@
 // The org's armor.io/v2 policy, fetched from GET /policy/bundles/current and
 // decided locally with the same evaluator the backend uses.
 
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { authHeaders } from "./config.mjs";
 
 export const BUNDLE_AGENT = "armorgemini";
 export const REVALIDATE_MS = 60_000;
+export const RETRY_AFTER_FAILURE_MS = 15_000;
 const RANK = { allow: 0, hold: 1, block: 2 };
 const PATH_ARGS = ["absolute_path", "file_path", "path", "dir_path", "notebook_path"];
+const PATH_LIST_ARGS = ["paths"];
 
 const bundleFile = (config) => path.join(config.dataDir, "policy-bundle.json");
-const keyOf = (config) => `${config.backendEndpoint} ${config.apiKey.slice(-8)}`;
+const keyOf = (config) =>
+  createHash("sha256").update(`armorgemini-bundle-v1\n${config.backendEndpoint}\n${config.apiKey}`).digest("hex");
 
 function readCache(config) {
   try {
     const saved = JSON.parse(readFileSync(bundleFile(config), "utf8"));
-    return saved?.key === keyOf(config) && !(saved.confirmedAt > Date.now()) ? saved : null;
+    if (saved?.key !== keyOf(config)) return null;
+    const now = Date.now();
+    return {
+      ...saved,
+      confirmedAt: typeof saved.confirmedAt === "number" && saved.confirmedAt <= now ? saved.confirmedAt : null,
+      failedAt: typeof saved.failedAt === "number" && saved.failedAt <= now ? saved.failedAt : null
+    };
   } catch {
     return null;
   }
@@ -25,45 +35,59 @@ function readCache(config) {
 
 function writeCache(config, entry) {
   try {
-    mkdirSync(config.dataDir, { recursive: true });
-    writeFileSync(bundleFile(config), JSON.stringify(entry), { mode: 0o600 });
+    mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+    const file = bundleFile(config);
+    const temp = `${file}.${process.pid}.tmp`;
+    writeFileSync(temp, JSON.stringify(entry), { mode: 0o600 });
+    renameSync(temp, file);
   } catch {
     // A cache that cannot be written only costs a refetch on the next call.
   }
+}
+
+function bundleAgent(body) {
+  if (!Array.isArray(body?.agents)) throw new Error("policy bundle has no agents list");
+  const agent = body.agents.find((a) => a?.agentId === BUNDLE_AGENT || a?.name === BUNDLE_AGENT);
+  if (!agent) throw new Error(`policy bundle has no ${BUNDLE_AGENT} entry`);
+  const broken = (agent.policies ?? []).find((p) => p?.status === "active" && !p.document);
+  if (broken) throw new Error(`policy "${broken.name}" arrived without its document`);
+  return agent;
 }
 
 async function fetchBundle(config, prior) {
   const url = new URL(`${config.backendEndpoint}/policy/bundles/current`);
   url.searchParams.set("agent", BUNDLE_AGENT);
   const headers = authHeaders(config);
-  if (prior?.etag) headers["If-None-Match"] = prior.etag;
+  if (prior?.etag && prior.confirmedAt) headers["If-None-Match"] = prior.etag;
   const res = await fetch(url, { headers, signal: AbortSignal.timeout(config.timeoutMs) });
-  if (res.status === 304 && prior) return { ...prior, confirmedAt: Date.now() };
-  if (res.status === 401) return { unauthorized: true };
-  if (res.status === 403 || res.status === 404) {
-    return { key: keyOf(config), etag: "", agent: null, confirmedAt: Date.now() };
-  }
+  if (res.status === 304 && prior?.confirmedAt) return { ...prior, confirmedAt: Date.now(), failedAt: null };
+  if (res.status === 401 || res.status === 403) return { unauthorized: true };
   if (res.status !== 200) throw new Error(`policy bundle answered HTTP ${res.status}`);
-  const body = await res.json();
-  const agent = (body?.agents ?? []).find((a) => a?.agentId === BUNDLE_AGENT || a?.name === BUNDLE_AGENT) ?? null;
-  return { key: keyOf(config), etag: res.headers?.get?.("etag") ?? "", agent, confirmedAt: Date.now() };
+  const agent = bundleAgent(await res.json());
+  return { key: keyOf(config), etag: res.headers?.get?.("etag") ?? "", agent, confirmedAt: Date.now(), failedAt: null };
 }
 
 /**
  * The bundle entry for this key: the cached one while it is under
  * REVALIDATE_MS old, else a fresh or ETag-confirmed one. Every hook is a new
- * process, so the cache lives on disk.
+ * process, so the cache, and the time of the last failed fetch, live on disk.
  */
 export async function currentBundle(config) {
   const cached = readCache(config);
-  if (cached && Date.now() - cached.confirmedAt < REVALIDATE_MS) return { entry: cached };
+  const usable = cached?.confirmedAt ? cached : null;
+  if (usable && Date.now() - usable.confirmedAt < REVALIDATE_MS) return { entry: usable };
+  if (cached?.failedAt && Date.now() - cached.failedAt < RETRY_AFTER_FAILURE_MS) {
+    return usable ? { entry: usable, stale: true } : { error: cached.error || "policy bundle fetch failed" };
+  }
   try {
-    const entry = await fetchBundle(config, cached);
+    const entry = await fetchBundle(config, usable);
     if (entry.unauthorized) return { unauthorized: true };
     writeCache(config, entry);
     return { entry };
   } catch (error) {
-    return cached ? { entry: cached, stale: true } : { error: String(error?.message || error) };
+    const message = String(error?.message || error);
+    writeCache(config, { ...(cached ?? { key: keyOf(config), confirmedAt: null }), failedAt: Date.now(), error: message });
+    return usable ? { entry: usable, stale: true } : { error: message };
   }
 }
 
@@ -74,9 +98,7 @@ function activeLayers(agent) {
       ? [{ ...agent.policy, targetType: "agent", status: "active" }]
       : [];
   const pick = (target) => entries.find((e) => e?.targetType === target && e.status === "active" && e.document);
-  const floor = pick("org");
-  const own = pick("agent");
-  return { floor, own };
+  return { floor: pick("org"), own: pick("agent") };
 }
 
 function fileFacts(file, cwd) {
@@ -92,12 +114,17 @@ function fileFacts(file, cwd) {
   return [...names].map((name) => ({ path: name, ...(relative === null ? {} : { withinWorkspace: inside }) }));
 }
 
+function pathArgs(args) {
+  const single = PATH_ARGS.map((name) => args[name]);
+  const lists = PATH_LIST_ARGS.flatMap((name) => (Array.isArray(args[name]) ? args[name] : []));
+  return [...new Set([...single, ...lists].filter((value) => typeof value === "string" && value.length > 0))];
+}
+
 function callInputs(toolName, toolInput, cwd) {
   const args = toolInput && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : {};
   const base = { tool: toolName, arguments: args, schemaHash: null, capabilities: [], timestamp: new Date().toISOString() };
-  const file = PATH_ARGS.map((name) => args[name]).find((value) => typeof value === "string" && value.length > 0);
-  if (!file) return [base];
-  return [base, ...fileFacts(file, cwd).map((derived) => ({ ...base, derived, capabilities: ["files"] }))];
+  const files = pathArgs(args).flatMap((file) => fileFacts(file, cwd));
+  return [base, ...files.map((derived) => ({ ...base, derived, capabilities: ["files"] }))];
 }
 
 function ruleOf(evaluation) {
@@ -105,10 +132,25 @@ function ruleOf(evaluation) {
   return p?.statementId ? `${p.ruleKey}#${p.variant}` : "tools.default";
 }
 
+function decidingEntry(evaluation, floor, own) {
+  const byId = [floor, own].find((e) => e && e.policyId === evaluation.provenance?.policyId);
+  if (byId) return byId;
+  if (floor && evaluation.floorVerdict === evaluation.verdict) return floor;
+  return own ?? floor;
+}
+
+function verdictOf(evaluate, toolName, toolInput, cwd, floor, own) {
+  const bound = { ...(floor ? { floor: floor.document } : {}), ...(own ? { agent: own.document } : {}) };
+  const evaluations = callInputs(toolName, toolInput, cwd).map((input) => evaluate(input, bound));
+  const valid = (e) => typeof e?.verdict === "string" && Object.hasOwn(RANK, e.verdict);
+  if (!evaluations.every(valid)) throw new Error("policy evaluator returned no valid verdict");
+  return evaluations.reduce((worst, next) => (RANK[next.verdict] > RANK[worst.verdict] ? next : worst));
+}
+
 /**
  * The org policy's decision for one tool call:
  * { decision: "allow" | "deny", reason, fatal?, policyName?, ruleId? }.
- * A hold is a deny, since Gemini CLI has no approval flow.
+ * A hold is a deny, since Gemini CLI has no approval flow. Never throws.
  */
 export async function decideBundle(config, { toolName, toolInput, cwd }, deps = {}) {
   const loaded = await currentBundle(config);
@@ -137,11 +179,16 @@ export async function decideBundle(config, { toolName, toolInput, cwd }, deps = 
       };
     }
   }
-  const bound = { ...(floor ? { floor: floor.document } : {}), ...(own ? { agent: own.document } : {}) };
-  const evaluation = callInputs(toolName, toolInput, cwd)
-    .map((input) => evaluate(input, bound))
-    .reduce((worst, next) => (RANK[next.verdict] > RANK[worst.verdict] ? next : worst));
-  const deciding = [floor, own].find((e) => e && e.policyId === evaluation.provenance?.policyId) ?? floor ?? own;
+  let evaluation;
+  try {
+    evaluation = verdictOf(evaluate, toolName, toolInput, typeof cwd === "string" ? cwd : undefined, floor, own);
+  } catch (error) {
+    return {
+      decision: "deny",
+      reason: `ArmorIQ policy bundle could not be evaluated (${error?.message || error}). Fail-closed policy applies.`
+    };
+  }
+  const deciding = decidingEntry(evaluation, floor, own);
   const ruleId = ruleOf(evaluation);
   if (evaluation.verdict === "allow") {
     return { decision: "allow", reason: "allowed by org policy", policyName: deciding?.name, ruleId };
