@@ -1,6 +1,6 @@
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { compile, parseYaml } from "@armoriq/policy-ir";
@@ -173,7 +173,8 @@ test("a 200 without a usable armorgemini entry fails closed", async () => {
     { agents: {} },
     { agents: [] },
     { agents: [{ agentId: "someone-else", policies: [] }] },
-    { agents: [{ agentId: "armorgemini", policies: [{ name: "x", targetType: "org", status: "active" }] }] }
+    { agents: [{ agentId: "armorgemini", policies: [{ name: "x", targetType: "org", status: "active" }] }] },
+    { agents: [{ agentId: "armorgemini", policy: { name: "legacy" } }] }
   ];
   for (const body of bodies) {
     await withFetch(async () => respond(200, body), async () => {
@@ -284,4 +285,28 @@ test("a bundle with no active policy allows, and an inactive agent denies", asyn
   await withFetch(async () => respond(200, { agents: [{ agentId: "armorgemini", name: "armorgemini", inactive: true, policies: [] }] }), async () => {
     assert.equal((await decideBundle(makeConfig(), shell("ls"))).decision, "deny");
   });
+});
+
+test("a cache from another key or backend, or stamped in the future, is not trusted", async () => {
+  const config = makeConfig();
+  await withFetch(async () => respond(200, bundleBody([floor])), () => decideBundle(config, shell("ls")));
+  const file = path.join(config.dataDir, "policy-bundle.json");
+  const good = JSON.parse(readFileSync(file, "utf8"));
+  const offline = async () => {
+    throw new Error("network unreachable");
+  };
+  const rows = [
+    ["another key", { ...config, apiKey: "other-key-87654321" }, good],
+    ["another backend", { ...config, backendEndpoint: "https://elsewhere.test" }, good],
+    ["future confirmedAt", config, { ...good, confirmedAt: Date.now() + 3_600_000 }],
+    ["future failedAt", config, { ...good, confirmedAt: null, failedAt: Date.now() + 3_600_000 }]
+  ];
+  for (const [name, rowConfig, saved] of rows) {
+    writeFileSync(file, JSON.stringify(saved));
+    await withFetch(offline, async (fetch) => {
+      const verdict = await decideBundle(rowConfig, shell("ls"));
+      assert.equal(verdict.decision, "deny", name);
+      assert.equal(fetch.mock.callCount(), 1, name);
+    });
+  }
 });

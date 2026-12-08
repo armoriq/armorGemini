@@ -49,7 +49,8 @@ function bundleAgent(body) {
   if (!Array.isArray(body?.agents)) throw new Error("policy bundle has no agents list");
   const agent = body.agents.find((a) => a?.agentId === BUNDLE_AGENT || a?.name === BUNDLE_AGENT);
   if (!agent) throw new Error(`policy bundle has no ${BUNDLE_AGENT} entry`);
-  const broken = (agent.policies ?? []).find((p) => p?.status === "active" && !p.document);
+  const entries = Array.isArray(agent.policies) ? agent.policies : agent.policy ? [{ ...agent.policy, status: "active" }] : [];
+  const broken = entries.find((p) => p?.status === "active" && !p.document);
   if (broken) throw new Error(`policy "${broken.name}" arrived without its document`);
   return agent;
 }
