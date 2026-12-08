@@ -2,6 +2,13 @@
 
 All notable changes to ArmorGemini are documented in this file. Dates are ISO YYYY-MM-DD.
 
+## Unreleased
+
+### Fixed
+
+- **Org-wide policy is enforced again.** `BeforeTool` called `POST /iap/enforce`, which the backend does not serve, so org policy never applied. It now fetches the org's v2 policy bundle from `GET /policy/bundles/current?agent=armorgemini` and decides each call locally with `@armoriq/policy-ir`, the same evaluator the backend and the other ArmorIQ plugins use. Rules on `args.command` and the `files.deny` list both apply, so an org policy can block `.env` reads and `curl`.
+- The bundle is cached in `${dataDir}/policy-bundle.json` and revalidated with its ETag every 60 seconds. A 401 is a fatal deny, 403 or 404 means no org policy applies, and an unreachable backend keeps the last bundle or fails closed when there is none. A `hold` verdict is denied, since Gemini CLI has no approval flow.
+
 ## 0.3.3 — 2026-08-22
 
 ### Changed

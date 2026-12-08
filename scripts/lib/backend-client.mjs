@@ -1,6 +1,5 @@
-// HTTP client for the ArmorIQ IAP backend.
-// ArmorGemini is backend-only: every enforcement decision and every audit
-// record flows through here. There is no local fallback.
+// HTTP client for the ArmorIQ IAP backend: audit records and the policy
+// profile commands. Tool-call decisions come from policy-bundle.mjs.
 
 import { authHeaders } from "./config.mjs";
 
@@ -25,64 +24,6 @@ async function jsonRequest(config, method, path, body) {
   } finally {
     clearTimeout(timer);
   }
-}
-
-/**
- * Ask the backend whether a tool call is allowed.
- *
- * Uses POST /iap/enforce, the same policy-evaluation endpoint the SDK's
- * `armoriq check` reads from. Returns an evaluation of the tool call against
- * the workspace's active ArmorIQ policy. No pre-registered intent token is
- * required (unlike /iap/verify-step, which is the CSRG-Merkle-proof path
- * ArmorClaude uses).
- *
- * Response shape from /iap/enforce:
- *   { allowed: bool, action: "allow" | "deny", reason: string,
- *     matched_policy: {...}|null }
- *
- * Fails closed on 4xx/5xx that indicate real auth or backend problems; fails
- * open (with a monitor-mode note) on 400 from an evolving backend schema, so
- * a payload contract drift doesn't wedge every session. The audit log still
- * captures every call either way, so no enforcement telemetry is lost.
- */
-export async function verifyStep(config, { sessionId, toolName, toolInput, description }) {
-  const res = await jsonRequest(config, "POST", "/iap/enforce", {
-    source: "armorgemini",
-    session_id: sessionId,
-    tool_name: toolName,
-    tool_input: toolInput,
-    description: description || undefined,
-    org_id: config.orgId
-  });
-
-  if (res.status === 401 || res.status === 403) {
-    return { allowed: false, reason: "ArmorIQ API key invalid or lacks permission", fatal: true };
-  }
-  // 400 == the backend rejected our payload shape. Log it, fall through to
-  // monitor mode instead of wedging the session. Real deny decisions come
-  // back as 200 with { allowed: false }.
-  if (res.status === 400) {
-    return {
-      allowed: true,
-      reason: `ArmorGemini monitor: backend HTTP 400 (payload contract drift), see logs`,
-      verdict: "monitor"
-    };
-  }
-  if (!res.ok) {
-    return {
-      allowed: false,
-      reason: `ArmorIQ backend unavailable (HTTP ${res.status || "network"}). Fail-closed policy applies.`,
-      fatal: false
-    };
-  }
-  const data = res.data || {};
-  const isAllowed = data.allowed !== false && data.action !== "deny";
-  return {
-    allowed: isAllowed,
-    reason: typeof data.reason === "string" ? data.reason : "",
-    verdict: data.action || (isAllowed ? "allow" : "deny"),
-    matchedPolicy: data.matched_policy || null
-  };
 }
 
 /**

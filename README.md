@@ -24,7 +24,7 @@ User Prompt ──► SessionStart hook             (banner: ENFORCING)
 Tool Call ──► BeforeTool hook  ──► 1. is tool in plan?          (drift check, local, no network)
                                     2. is plan still fresh?      (TTL)
                                     3. local policy match?       (${dataDir}/policy.json, no network)
-                                    4. POST /iap/enforce         (backend policy check)
+                                    4. org policy bundle         (GET /policy/bundles/current, decided locally)
                        │
                        ▼
                 allow | deny
@@ -132,7 +132,7 @@ Example flow:
 | `SessionStart` | Logs session_id, cwd, and configured state. Prints the ENFORCING banner. |
 | `BeforeAgent` | Injects a directive telling the model to call `register_intent_plan` (armorgemini-policy MCP) before any other tool. |
 | `BeforeToolSelection` | No-op today. Gemini API rejects `allowedFunctionNames` with `mode: "AUTO"`, and `mode: "ANY"` forces tool calls on every turn. Enforcement stays in `BeforeTool`. |
-| `BeforeTool` | Layered enforcement: (1) intent-drift check against the registered plan, (2) local policy check against `${dataDir}/policy.json` (source of truth for enforcement, written by `/armor:yes`), (3) backend `POST /iap/enforce` for org-wide policy. Any layer denying → deny. |
+| `BeforeTool` | Layered enforcement: (1) intent-drift check against the registered plan, (2) local policy check against `${dataDir}/policy.json` (source of truth for enforcement, written by `/armor:yes`), (3) the org's v2 policy, fetched from `GET /policy/bundles/current?agent=armorgemini` and decided locally with `@armoriq/policy-ir` (cached for 60 s, fail-closed when it cannot be loaded). Any layer denying → deny. |
 | `AfterTool` | Sanitizes input (redacts obvious secret-shaped keys, truncates long strings), then best-effort `POST /iap/audit`. Never blocks. |
 | `SessionEnd` | Clears the session's plan file. |
 
