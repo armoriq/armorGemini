@@ -1,7 +1,7 @@
 // The org's armor.io/v2 policy, fetched from GET /policy/bundles/current and
 // decided locally with the same evaluator the backend uses.
 
-import { createHash } from "node:crypto";
+import { scryptSync } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, renameSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -15,8 +15,14 @@ const PATH_ARGS = ["absolute_path", "file_path", "path", "dir_path", "notebook_p
 const PATH_LIST_ARGS = ["paths"];
 
 const bundleFile = (config) => path.join(config.dataDir, "policy-bundle.json");
-const keyOf = (config) =>
-  createHash("sha256").update(`armorgemini-bundle-v1\n${config.backendEndpoint}\n${config.apiKey}`).digest("hex");
+const fingerprints = new Map();
+function keyOf(config) {
+  const id = `${config.backendEndpoint}\n${config.apiKey}`;
+  if (!fingerprints.has(id)) {
+    fingerprints.set(id, scryptSync(config.apiKey, `armorgemini-bundle-v1:${config.backendEndpoint}`, 16).toString("hex"));
+  }
+  return fingerprints.get(id);
+}
 
 function readCache(config) {
   try {
