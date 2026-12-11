@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { compile, parseYaml } from "@armoriq/policy-ir";
 
 // ArmorGemini is backend-only: engine tests set/clear env for the API key
 // and stub globalThis.fetch to simulate backend responses. Tests that must
@@ -80,14 +81,36 @@ test("onBeforeTool DENIES every tool when ARMORIQ_API_KEY is missing (fail-close
   );
 });
 
-test("onBeforeTool (policy-only mode) ALLOWS when backend returns allowed=true", async () => {
-  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false" }, async () => {
+const blockShellPolicy = () => {
+  const parsed = parseYaml(`
+apiVersion: armor.io/v2
+kind: Policy
+metadata:
+  name: workspace-policy
+target:
+  org: "*"
+spec:
+  tools:
+    default: allow
+    rules:
+      run_shell_command: block
+`);
+  return compile(parsed.source ?? parsed.document ?? parsed, [], { policyId: "p-org" }).document;
+};
+
+const bundleResponse = (policies) => ({
+  ok: true,
+  status: 200,
+  headers: { get: () => '"v1"' },
+  json: async () => ({ agents: [{ agentId: "armorgemini", name: "armorgemini", policies }] })
+});
+
+test("onBeforeTool (policy-only mode) ALLOWS when the org policy allows the call", async () => {
+  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = mock.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({ allowed: true, verdict: "allow" })
-    }));
+    globalThis.fetch = mock.fn(async () => bundleResponse([
+      { policyId: "p-org", name: "workspace-policy", targetType: "org", status: "active", document: blockShellPolicy() }
+    ]));
     try {
       const { onBeforeTool } = await loadEngineFresh();
       const decision = await onBeforeTool({
@@ -96,24 +119,19 @@ test("onBeforeTool (policy-only mode) ALLOWS when backend returns allowed=true",
         tool_input: { path: "README.md" }
       });
       assert.equal(decision.decision, "allow");
+      assert.match(String(globalThis.fetch.mock.calls[0].arguments[0]), /\/policy\/bundles\/current\?agent=armorgemini$/);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 });
 
-test("onBeforeTool (policy-only mode) DENIES when backend returns allowed=false", async () => {
-  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false" }, async () => {
+test("onBeforeTool (policy-only mode) DENIES when the org policy blocks the call", async () => {
+  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = mock.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        allowed: false,
-        reason: "run_shell_command denied by workspace policy",
-        verdict: "deny"
-      })
-    }));
+    globalThis.fetch = mock.fn(async () => bundleResponse([
+      { policyId: "p-org", name: "workspace-policy", targetType: "org", status: "active", document: blockShellPolicy() }
+    ]));
     try {
       const { onBeforeTool } = await loadEngineFresh();
       const decision = await onBeforeTool({
@@ -122,7 +140,7 @@ test("onBeforeTool (policy-only mode) DENIES when backend returns allowed=false"
         tool_input: { command: "ls" }
       });
       assert.equal(decision.decision, "deny");
-      assert.match(decision.reason, /workspace policy/);
+      assert.match(decision.reason, /workspace-policy/);
       assert.match(decision.systemMessage, /ArmorGemini blocked/);
     } finally {
       globalThis.fetch = originalFetch;
@@ -130,8 +148,25 @@ test("onBeforeTool (policy-only mode) DENIES when backend returns allowed=false"
   });
 });
 
+test("onBeforeTool DENIES when the bundle holds a document the evaluator cannot read", async () => {
+  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock.fn(async () => bundleResponse([
+      { policyId: "p-org", name: "broken", targetType: "org", status: "active", document: { junk: true } }
+    ]));
+    try {
+      const { onBeforeTool } = await loadEngineFresh();
+      const decision = await onBeforeTool({ ...basePayload, tool_name: "read_file", tool_input: { path: "README.md" } });
+      assert.equal(decision.decision, "deny");
+      assert.match(decision.reason, /could not be evaluated/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
 test("onBeforeTool (policy-only mode) FATAL deny on 401 auth error", async () => {
-  await withEnv({ ARMORIQ_API_KEY: "wrong-key", ARMORGEMINI_INTENT_REQUIRED: "false" }, async () => {
+  await withEnv({ ARMORIQ_API_KEY: "wrong-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = mock.fn(async () => ({
       ok: false,
@@ -155,7 +190,7 @@ test("onBeforeTool (policy-only mode) FATAL deny on 401 auth error", async () =>
 });
 
 test("onBeforeTool (policy-only mode) DENIES fail-closed on backend network error", async () => {
-  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false" }, async () => {
+  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = mock.fn(async () => {
       throw new Error("network unreachable");
@@ -282,11 +317,7 @@ test("v0.3 onBeforeTool ALLOWS a tool that is present in the registered plan (an
   try {
     await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_DATA_DIR: dataDir }, async () => {
       const originalFetch = globalThis.fetch;
-      globalThis.fetch = mock.fn(async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({ allowed: true, verdict: "allow" })
-      }));
+      globalThis.fetch = mock.fn(async () => bundleResponse([]));
       try {
         const { onBeforeTool } = await loadEngineFresh();
         const decision = await onBeforeTool({
@@ -355,7 +386,7 @@ test("v0.3 onBeforeAgent injects the register_intent_plan directive with session
 });
 
 test("v0.3 onBeforeAgent injects NOTHING in policy-only mode", async () => {
-  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false" }, async () => {
+  await withEnv({ ARMORIQ_API_KEY: "test-key", ARMORGEMINI_INTENT_REQUIRED: "false", ARMORGEMINI_DATA_DIR: makeScratchDataDir() }, async () => {
     const { onBeforeAgent } = await loadEngineFresh();
     const decision = await onBeforeAgent({
       ...basePayload,

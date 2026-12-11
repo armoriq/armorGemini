@@ -25,7 +25,8 @@
 // mid-migration.
 
 import { loadConfig } from "./config.mjs";
-import { verifyStep, sendAudit } from "./backend-client.mjs";
+import { sendAudit } from "./backend-client.mjs";
+import { decideBundle } from "./policy-bundle.mjs";
 import { writeLog } from "./hook-io.mjs";
 import { INTENT_PLAN_FORMAT, planContainsTool, planToolNames } from "./intent-schema.mjs";
 import { loadPlan, hasPlan, clearPlan, planAgeSeconds } from "./planner.mjs";
@@ -195,7 +196,6 @@ export async function onBeforeTool(payload) {
   const toolName = payload?.tool_name || "";
   const toolInput = payload?.tool_input || {};
   const sessionId = payload?.session_id || "";
-  const description = typeof toolInput.description === "string" ? toolInput.description : undefined;
 
   // Our own MCP tools always allowed; otherwise the plan registration
   // would itself require a plan and nothing would ever run.
@@ -264,13 +264,8 @@ export async function onBeforeTool(payload) {
     }
   }
 
-  // --- Layer 2b: backend policy check ---
-  const verdict = await verifyStep(config, {
-    sessionId,
-    toolName,
-    toolInput,
-    description
-  });
+  // --- Layer 2b: the org's v2 policy bundle ---
+  const verdict = await decideBundle(config, { toolName, toolInput, cwd: payload?.cwd });
 
   if (verdict.fatal) {
     writeLog(`FATAL DENY ${toolName} - ${verdict.reason}`);
@@ -281,11 +276,11 @@ export async function onBeforeTool(payload) {
     };
   }
 
-  if (!verdict.allowed) {
+  if (verdict.decision === "deny") {
     writeLog(`DENY ${toolName} - ${verdict.reason}`);
     return {
       decision: "deny",
-      reason: verdict.reason || `Denied by ArmorIQ policy`,
+      reason: verdict.reason,
       systemMessage: `🛡️ ArmorGemini blocked ${toolName}`
     };
   }
@@ -293,8 +288,8 @@ export async function onBeforeTool(payload) {
   writeLog(`ALLOW ${toolName}`);
   return {
     decision: "allow",
-    systemMessage: verdict.matchedPolicy
-      ? `🛡️ ArmorGemini: ${toolName} allowed (rule: ${verdict.matchedPolicy.name || verdict.matchedPolicy.id || "matched"})`
+    systemMessage: verdict.policyName
+      ? `🛡️ ArmorGemini: ${toolName} allowed (policy: ${verdict.policyName})`
       : `🛡️ ArmorGemini: ${toolName} allowed (${config.intentRequired ? "in plan, " : ""}no matching deny policy)`
   };
 }

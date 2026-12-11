@@ -18,6 +18,7 @@
     "mcp": "node scripts/policy-mcp.mjs"
   },
   "dependencies": {
+    "@armoriq/policy-ir": "0.1.9",
     "@modelcontextprotocol/sdk": "^1.0.4",
     "zod": "^3.23.8"
   },
