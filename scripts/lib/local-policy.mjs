@@ -70,7 +70,9 @@ export function readActivePolicy(dataDir) {
   if (!existsSync(p)) return null;
   try {
     const parsed = JSON.parse(readFileSync(p, "utf-8"));
-    return parsed?.policy || null;
+    const policy = parsed?.policy;
+    const usable = policy && typeof policy === "object" && Array.isArray(policy.statements ?? []);
+    return usable ? policy : null;
   } catch {
     return null;
   }
@@ -78,6 +80,11 @@ export function readActivePolicy(dataDir) {
 
 export function hasActivePolicy(dataDir) {
   return existsSync(activePath(dataDir));
+}
+
+/** A policy file is there but holds no usable policy, so its rules are unknown. */
+export function isPolicyUnreadable(dataDir) {
+  return hasActivePolicy(dataDir) && !readActivePolicy(dataDir);
 }
 
 function normalizeToolName(name) {

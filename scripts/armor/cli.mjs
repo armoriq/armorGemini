@@ -18,7 +18,7 @@ import {
 } from "../lib/backend-client.mjs";
 import { stagePending, readPending, clearPending } from "../lib/pending.mjs";
 import { policyToYaml } from "../lib/policy-yaml.mjs";
-import { saveActivePolicy, readActivePolicy } from "../lib/local-policy.mjs";
+import { saveActivePolicy, readActivePolicy, isPolicyUnreadable } from "../lib/local-policy.mjs";
 
 const [, , sub, ...rest] = process.argv;
 
@@ -58,6 +58,10 @@ function printStagedPreview(record) {
 async function cmdList() {
   const config = requireConfigured();
   const policy = readActivePolicy(config.dataDir);
+  if (isPolicyUnreadable(config.dataDir)) {
+    console.log("policy.json cannot be read, so every tool call is blocked. Fix or delete it, or write a new one with /armor:add and /armor:yes.");
+    return;
+  }
   if (!policy) {
     console.log("No active local policy. Every tool falls to the default (allow) until /armor:add + /armor:yes.");
     return;

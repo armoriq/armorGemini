@@ -105,6 +105,24 @@ test("a rejected key still blocks in monitor", async (t) => {
   }
 });
 
+test("a local policy file that cannot be read blocks in both modes, signed in or out", async (t) => {
+  const dataDir = setup(t, SIGNED_IN);
+  for (const content of ["{ not json", "{}", '{"policy":{"statements":"none"}}']) {
+    writeFileSync(path.join(dataDir, "policy.json"), content);
+    for (const mode of ["monitor", "enforce"]) {
+      process.env.ARMORGEMINI_MODE = mode;
+      const decision = await onBeforeTool(CALL);
+      assert.equal(decision.decision, "deny", content);
+      assert.match(decision.reason, /cannot read your local policy/);
+    }
+  }
+  delete process.env.ARMORIQ_API_KEY;
+  for (const mode of ["monitor", "enforce"]) {
+    process.env.ARMORGEMINI_MODE = mode;
+    assert.match((await onBeforeTool(CALL)).reason, /cannot read your local policy/);
+  }
+});
+
 test("the local policy still blocks in monitor, signed in or out, with a missing plan", async (t) => {
   const dataDir = setup(t, { ...SIGNED_IN, ARMORGEMINI_INTENT_REQUIRED: "true" });
   const statement = {

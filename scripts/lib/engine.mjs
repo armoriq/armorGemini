@@ -33,7 +33,7 @@ import { decideBundle } from "./policy-bundle.mjs";
 import { writeLog } from "./hook-io.mjs";
 import { INTENT_PLAN_FORMAT, planContainsTool, planToolNames } from "./intent-schema.mjs";
 import { loadPlan, hasPlan, clearPlan, planAgeSeconds } from "./planner.mjs";
-import { readActivePolicy, evaluateLocalPolicy } from "./local-policy.mjs";
+import { readActivePolicy, evaluateLocalPolicy, isPolicyUnreadable } from "./local-policy.mjs";
 
 function sanitizeInput(input) {
   const denyKeys = /(password|token|secret|api[_-]?key|authorization)/i;
@@ -213,6 +213,17 @@ export async function onBeforeTool(payload) {
 // /armor:yes writes the confirmed policy to dataDir/policy.json. The user wrote
 // these rules, so they block in both modes.
 function localPolicyDenial(config, toolName) {
+  if (isPolicyUnreadable(config.dataDir)) {
+    writeLog(`DENY ${toolName} - policy.json cannot be read`);
+    return {
+      decision: "deny",
+      blocksInMonitor: true,
+      reason:
+        "ArmorGemini cannot read your local policy file, so every tool call is blocked. " +
+        "Fix or delete policy.json in the ArmorGemini data directory, or write it again with /armor:add and /armor:yes.",
+      systemMessage: `🛡️ ArmorGemini blocked ${toolName} (local policy file cannot be read)`
+    };
+  }
   const localPolicy = readActivePolicy(config.dataDir);
   const verdict = localPolicy && evaluateLocalPolicy(localPolicy, toolName);
   if (verdict?.decision !== "deny") return null;
@@ -269,7 +280,7 @@ async function decideCall(config, payload) {
   const toolInput = payload?.tool_input || {};
   const denied = config.mode === "monitor" ? "WOULD DENY" : "DENY";
   if (!config.isConfigured) {
-    const localDenial = config.mode === "monitor" ? localPolicyDenial(config, toolName) : null;
+    const localDenial = localPolicyDenial(config, toolName);
     if (localDenial) return localDenial;
     writeLog(`${denied} ${toolName || "?"} - plugin not configured (missing ARMORIQ_API_KEY)`);
     return notConfiguredDecision();

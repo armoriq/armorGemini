@@ -142,6 +142,6 @@ export function authHeaders(config) {
     "Content-Type": "application/json",
     "Accept": "application/json",
     "Authorization": `Bearer ${config.apiKey}`,
-    "X-ArmorIQ-Client": "armorgemini/0.3.0"
+    "X-ArmorIQ-Client": "armorgemini/0.4.0"
   };
 }
