@@ -74,9 +74,9 @@ server.registerTool(
   {
     title: "Register an intent plan for the current session",
     description:
-      "Declare the tools you intend to call BEFORE using any other tool. " +
-      "ArmorGemini enforces every tool call at BeforeTool time against this " +
-      "plan; drift (a tool not listed here) is denied. Pass the session_id " +
+      "When the ArmorGemini directive asks for a plan, declare the tools you " +
+      "intend to call BEFORE using any other tool. Each call is then checked " +
+      "against this plan; drift (a tool not listed here) is denied. Pass the session_id " +
       "that was included in the directive you were shown at the start of " +
       "this turn.",
     inputSchema: {

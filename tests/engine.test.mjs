@@ -13,6 +13,9 @@ import { compile, parseYaml } from "@armoriq/policy-ir";
 // v0.3 tests also exercise the intent-plan flow: they write a plan file
 // into a scratch data dir and assert BeforeTool denies drift.
 
+// Blocking is tested in enforce mode; the monitor tests unset this.
+process.env.ARMORGEMINI_MODE = "enforce";
+
 const basePayload = {
   session_id: "test-session",
   cwd: "/tmp/test",

@@ -2,14 +2,14 @@
 
 ArmorIQ intent-based security enforcement plugin for the Gemini CLI. Enforces that Gemini declares what it intends to do before doing it, and every action is checked against that declared intent.
 
-**Status:** v0.3.2. Intent-plan enforcement via a bundled MCP server, local-first policy activation (`/armor:yes` is the only confirmation), backend policy layer on top for org-wide rules. Requires an ArmorIQ API key. See [CHANGELOG](CHANGELOG.md) for what changed.
+**Status:** v0.4.0. Intent-plan enforcement via a bundled MCP server, local-first policy activation (`/armor:yes` is the only confirmation), backend policy layer on top for org-wide rules. Requires an ArmorIQ API key. See [CHANGELOG](CHANGELOG.md) for what changed.
 
 ## Design
 
-ArmorGemini is **backend-authoritative for policy** and **local-first for intent drift**. Every enforcement decision that catches drift fires client-side without waiting on the network; every policy decision flows through the ArmorIQ IAP backend. If the plugin is not configured with an API key, hooks fail closed and every tool call is denied with a clear "not configured" message.
+ArmorGemini is **backend-authoritative for policy** and **local-first for intent drift**. Every enforcement decision that catches drift fires client-side without waiting on the network; every policy decision flows through the ArmorIQ IAP backend. The default mode is monitor: calls run, and one your org policy would block is flagged in the session. `ARMORGEMINI_MODE=enforce` blocks it instead, requires a plan, and denies every tool call while the plugin is not configured with an API key. In both modes your local policy (`/armor:yes`) blocks, and so does an API key that ArmorIQ rejects. ArmorGemini does not read the workspace mode set in ArmorIQ Tools.
 
 ```
-User Prompt ──► SessionStart hook             (banner: ENFORCING)
+User Prompt ──► SessionStart hook             (banner: MONITORING or ENFORCING)
                        │
                        ▼
                 BeforeAgent hook               (inject "declare your plan first" directive)
@@ -67,7 +67,8 @@ End users should not need these. For local dev or CI:
 | `ARMORIQ_ORG_ID` | Scope the plugin to a specific ArmorIQ org. |
 | `ARMORGEMINI_TIMEOUT_MS` | Per-request timeout to the backend (default 8000). |
 | `ARMORGEMINI_DATA_DIR` | Where per-session plan files live. Default `~/.gemini/armorgemini`. |
-| `ARMORGEMINI_INTENT_REQUIRED` | Set to `false` to disable intent-plan enforcement and fall back to policy-only mode (v0.2 behavior). |
+| `ARMORGEMINI_MODE` | `monitor` (default) or `enforce`. Any other value enforces. |
+| `ARMORGEMINI_INTENT_REQUIRED` | Whether a call needs a registered plan. Default `true` in enforce mode and `false` in monitor mode. |
 | `ARMORGEMINI_PLAN_TTL_SECONDS` | Age (in seconds) after which a stored plan is treated as stale. Default 600. |
 
 ### Reconnecting or switching accounts
@@ -83,8 +84,8 @@ Bundled with the plugin, declared in `gemini-extension.json` under `mcpServers`.
 
 | Tool | Purpose |
 |---|---|
-| `register_intent_plan` | Declare your plan for the current turn. Must be called before any other tool when `ARMORGEMINI_INTENT_REQUIRED=true` (the default). |
-| `reset_intent_plan` | Clear the current plan explicitly. The next tool call will be denied until a fresh plan is registered. |
+| `register_intent_plan` | Declare your plan for the current turn. Must be called before any other tool when a plan is required (the default in enforce mode). |
+| `reset_intent_plan` | Clear the current plan explicitly. When a plan is required, the next tool call is denied until a fresh plan is registered. |
 | `get_intent_plan` | Read the currently registered plan for a session. Informational. |
 
 The plan shape:
@@ -99,7 +100,7 @@ The plan shape:
 }
 ```
 
-Tools listed in `steps[].action` are allowed for the rest of the turn. Anything else is denied at BeforeTool as intent drift.
+Tools listed in `steps[].action` are allowed for the rest of the turn. In enforce mode, anything else is denied at BeforeTool as intent drift.
 
 ## The `/armor` slash commands
 
@@ -129,10 +130,10 @@ Example flow:
 
 | Hook | What ArmorGemini does |
 |---|---|
-| `SessionStart` | Logs session_id, cwd, and configured state. Prints the ENFORCING banner. |
-| `BeforeAgent` | Injects a directive telling the model to call `register_intent_plan` (armorgemini-policy MCP) before any other tool. |
+| `SessionStart` | Logs session_id, cwd, and configured state. Prints the MONITORING or ENFORCING banner. |
+| `BeforeAgent` | When a plan is required, injects a directive telling the model to call `register_intent_plan` (armorgemini-policy MCP) before any other tool. |
 | `BeforeToolSelection` | No-op today. Gemini API rejects `allowedFunctionNames` with `mode: "AUTO"`, and `mode: "ANY"` forces tool calls on every turn. Enforcement stays in `BeforeTool`. |
-| `BeforeTool` | Layered enforcement: (1) intent-drift check against the registered plan, (2) local policy check against `${dataDir}/policy.json` (source of truth for enforcement, written by `/armor:yes`), (3) the org's v2 policy, fetched from `GET /policy/bundles/current?agent=armorgemini` and decided locally with `@armoriq/policy-ir` (cached for 60 s, fail-closed when it cannot be loaded). Any layer denying → deny. |
+| `BeforeTool` | Layered enforcement: (1) local policy check against `${dataDir}/policy.json` (written by `/armor:yes`), (2) intent-drift check against the registered plan when one is required, (3) the org's v2 policy, fetched from `GET /policy/bundles/current?agent=armorgemini` and decided locally with `@armoriq/policy-ir` (cached for 60 s, fail-closed when it cannot be loaded). Any layer denying → deny in enforce mode; in monitor mode only layer 1 and a rejected API key deny. |
 | `AfterTool` | Sanitizes input (redacts obvious secret-shaped keys, truncates long strings), then best-effort `POST /iap/audit`. Never blocks. |
 | `SessionEnd` | Clears the session's plan file. |
 

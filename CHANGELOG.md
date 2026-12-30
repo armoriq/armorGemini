@@ -2,7 +2,12 @@
 
 All notable changes to ArmorGemini are documented in this file. Dates are ISO YYYY-MM-DD.
 
-## Unreleased
+## 0.4.0
+
+### Changed
+
+- **Monitor is the default mode.** `ARMORGEMINI_MODE` is new. In `monitor`, a call the org policy would block runs and is flagged in the session, no intent plan is asked for, and a plugin that is not signed in no longer blocks every tool. The local policy from `/armor:yes` and an API key ArmorIQ rejects still block. Set `ARMORGEMINI_MODE=enforce` to block as before.
+- The local policy is checked before the intent plan. A `policy.json` that cannot be read blocks every call and says why.
 
 ### Fixed
 

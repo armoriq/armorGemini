@@ -3,7 +3,7 @@
 // v0.3 flow (matches ArmorClaude's enforcement model, ported to Gemini's
 // hook set):
 //
-//   SessionStart        show ENFORCING banner
+//   SessionStart        show the MONITORING or ENFORCING banner
 //   BeforeAgent         inject a directive telling the model to call
 //                       register_intent_plan (our MCP tool) BEFORE any
 //                       other tool. drops the session_id inline so the
@@ -15,11 +15,14 @@
 //   BeforeTool          two-layer check:
 //                         1. intent drift: tool must be in the plan
 //                         2. policy: backend /iap/enforce verdict
-//                       either failing → deny.
+//                       either failing → deny in enforce mode; in monitor
+//                       mode the call runs and the verdict is logged.
 //   AfterTool           best-effort audit to /iap/audit
 //   SessionEnd          clear the session's plan file so we don't leak
 //
-// If the plugin is not configured (missing API key), hooks fail closed.
+// ARMORGEMINI_MODE is monitor by default. In both modes the user's local policy
+// and a rejected API key deny. In enforce mode, a plugin that is not configured
+// (missing API key) fails closed.
 // If ARMORGEMINI_INTENT_REQUIRED=false, the drift check is skipped and
 // enforcement falls back to policy-only (v0.2 behavior) for operators
 // mid-migration.
@@ -30,7 +33,7 @@ import { decideBundle } from "./policy-bundle.mjs";
 import { writeLog } from "./hook-io.mjs";
 import { INTENT_PLAN_FORMAT, planContainsTool, planToolNames } from "./intent-schema.mjs";
 import { loadPlan, hasPlan, clearPlan, planAgeSeconds } from "./planner.mjs";
-import { readActivePolicy, evaluateLocalPolicy } from "./local-policy.mjs";
+import { readActivePolicy, evaluateLocalPolicy, isPolicyUnreadable } from "./local-policy.mjs";
 
 function sanitizeInput(input) {
   const denyKeys = /(password|token|secret|api[_-]?key|authorization)/i;
@@ -61,12 +64,19 @@ function notConfiguredDecision() {
 export async function onSessionStart(payload) {
   const config = loadConfig();
   writeLog(
-    `SessionStart session=${payload?.session_id || "?"} cwd=${payload?.cwd || "?"} configured=${config.isConfigured} intentRequired=${config.intentRequired}`
+    `SessionStart session=${payload?.session_id || "?"} cwd=${payload?.cwd || "?"} configured=${config.isConfigured} mode=${config.mode} intentRequired=${config.intentRequired}`
   );
   if (!config.isConfigured) {
+    const effect = config.mode === "monitor" ? "Only your local policy blocks tool calls." : "Every tool call is blocked.";
+    return {
+      systemMessage: `🛡️ ArmorGemini not connected. ${effect} Run \`armoriq login --product armorgemini\` to connect.`
+    };
+  }
+  if (config.mode === "monitor") {
     return {
       systemMessage:
-        "🛡️ ArmorGemini not connected. Run `armoriq login --product armorgemini` to enable enforcement."
+        "🛡️ ArmorGemini active (MONITORING). Your local policy blocks; a call your org policy would block runs and is flagged. " +
+        "Set ARMORGEMINI_MODE=enforce to block it."
     };
   }
   const mode = config.intentRequired ? "ENFORCING · intent required" : "ENFORCING · policy only";
@@ -186,15 +196,96 @@ function isMcpArmorTool(toolName) {
 
 export async function onBeforeTool(payload) {
   const config = loadConfig();
+  const { blocksInMonitor, ...decision } = await decideCall(config, payload);
+  if (config.mode !== "monitor" || decision.decision !== "deny" || blocksInMonitor) return decision;
+
+  const toolName = payload?.tool_name || "?";
+  writeLog(`MONITOR ${toolName} - let run`);
+  // Signed out, every call lands here; the SessionStart banner already said so.
+  if (!config.isConfigured) return { decision: "allow" };
+  const why = String(decision.reason || "").split("\n")[0].slice(0, 200);
+  return {
+    decision: "allow",
+    systemMessage: `🛡️ ArmorGemini would block ${toolName} in enforce mode (${why}). Monitor let it run.`
+  };
+}
+
+// /armor:yes writes the confirmed policy to dataDir/policy.json. The user wrote
+// these rules, so they block in both modes.
+function localPolicyDenial(config, toolName) {
+  if (isPolicyUnreadable(config.dataDir)) {
+    writeLog(`DENY ${toolName} - policy.json cannot be read`);
+    return {
+      decision: "deny",
+      blocksInMonitor: true,
+      reason:
+        "ArmorGemini cannot read your local policy file, so every tool call is blocked. " +
+        "Fix or delete policy.json in the ArmorGemini data directory, or write it again with /armor:add and /armor:yes.",
+      systemMessage: `🛡️ ArmorGemini blocked ${toolName} (local policy file cannot be read)`
+    };
+  }
+  const localPolicy = readActivePolicy(config.dataDir);
+  const verdict = localPolicy && evaluateLocalPolicy(localPolicy, toolName);
+  if (verdict?.decision !== "deny") return null;
+  writeLog(`DENY ${toolName} - ${verdict.reason}`);
+  return {
+    decision: "deny",
+    blocksInMonitor: true,
+    reason: verdict.reason,
+    systemMessage: `🛡️ ArmorGemini blocked ${toolName} (local policy)`
+  };
+}
+
+function planDenial(config, sessionId, toolName, denied) {
+  if (!config.intentRequired) return null;
+  if (!hasPlan(config.dataDir, sessionId)) {
+    writeLog(`${denied} ${toolName} - no intent plan registered`);
+    return {
+      decision: "deny",
+      reason:
+        `ArmorGemini denies ${toolName}: no intent plan registered for this session. ` +
+        `Call register_intent_plan (armorgemini-policy MCP) with your plan first, ` +
+        `then retry. Set ARMORGEMINI_INTENT_REQUIRED=false to disable this check.`,
+      systemMessage: `🛡️ ArmorGemini blocked ${toolName} — no plan registered`
+    };
+  }
+  const age = planAgeSeconds(config.dataDir, sessionId);
+  if (age > config.planTtlSeconds) {
+    writeLog(`${denied} ${toolName} - plan expired (age=${age}s ttl=${config.planTtlSeconds}s)`);
+    return {
+      decision: "deny",
+      reason:
+        `ArmorGemini denies ${toolName}: the current intent plan is ${Math.round(age)}s old ` +
+        `(TTL is ${config.planTtlSeconds}s). Call register_intent_plan with a fresh plan and retry.`,
+      systemMessage: `🛡️ ArmorGemini blocked ${toolName} — plan expired, re-plan required`
+    };
+  }
+  const plan = loadPlan(config.dataDir, sessionId);
+  if (!planContainsTool(plan, toolName)) {
+    writeLog(`${denied} ${toolName} - intent drift (not in plan steps)`);
+    return {
+      decision: "deny",
+      reason:
+        `ArmorGemini intent drift: ${toolName} is not in the registered plan for this session. ` +
+        `Plan allowed: ${planToolNames(plan).join(", ")}. ` +
+        `Re-plan via register_intent_plan if you genuinely need this tool.`,
+      systemMessage: `🛡️ ArmorGemini blocked ${toolName} — intent drift`
+    };
+  }
+  return null;
+}
+
+async function decideCall(config, payload) {
+  const toolName = payload?.tool_name || "";
+  const toolInput = payload?.tool_input || {};
+  const denied = config.mode === "monitor" ? "WOULD DENY" : "DENY";
   if (!config.isConfigured) {
-    writeLog(
-      `DENY ${payload?.tool_name || "?"} - plugin not configured (missing ARMORIQ_API_KEY)`
-    );
+    const localDenial = localPolicyDenial(config, toolName);
+    if (localDenial) return localDenial;
+    writeLog(`${denied} ${toolName || "?"} - plugin not configured (missing ARMORIQ_API_KEY)`);
     return notConfiguredDecision();
   }
 
-  const toolName = payload?.tool_name || "";
-  const toolInput = payload?.tool_input || {};
   const sessionId = payload?.session_id || "";
 
   // Our own MCP tools always allowed; otherwise the plan registration
@@ -207,77 +298,33 @@ export async function onBeforeTool(payload) {
     };
   }
 
-  // --- Layer 1: intent-plan drift check (skipped in policy-only mode) ---
-  if (config.intentRequired) {
-    if (!hasPlan(config.dataDir, sessionId)) {
-      writeLog(`DENY ${toolName} - no intent plan registered`);
-      return {
-        decision: "deny",
-        reason:
-          `ArmorGemini denies ${toolName}: no intent plan registered for this session. ` +
-          `Call register_intent_plan (armorgemini-policy MCP) with your plan first, ` +
-          `then retry. Set ARMORGEMINI_INTENT_REQUIRED=false to disable this check.`,
-        systemMessage: `🛡️ ArmorGemini blocked ${toolName} — no plan registered`
-      };
-    }
-    const age = planAgeSeconds(config.dataDir, sessionId);
-    if (age > config.planTtlSeconds) {
-      writeLog(`DENY ${toolName} - plan expired (age=${age}s ttl=${config.planTtlSeconds}s)`);
-      return {
-        decision: "deny",
-        reason:
-          `ArmorGemini denies ${toolName}: the current intent plan is ${Math.round(age)}s old ` +
-          `(TTL is ${config.planTtlSeconds}s). Call register_intent_plan with a fresh plan and retry.`,
-        systemMessage: `🛡️ ArmorGemini blocked ${toolName} — plan expired, re-plan required`
-      };
-    }
-    const plan = loadPlan(config.dataDir, sessionId);
-    if (!planContainsTool(plan, toolName)) {
-      writeLog(`DENY ${toolName} - intent drift (not in plan steps)`);
-      return {
-        decision: "deny",
-        reason:
-          `ArmorGemini intent drift: ${toolName} is not in the registered plan for this session. ` +
-          `Plan allowed: ${planToolNames(plan).join(", ")}. ` +
-          `Re-plan via register_intent_plan if you genuinely need this tool.`,
-        systemMessage: `🛡️ ArmorGemini blocked ${toolName} — intent drift`
-      };
-    }
-  }
+  // --- Local policy check: a local deny skips the network hop. It runs before
+  // the plan check so that a would-deny there cannot hide it in monitor mode. ---
+  const localDenial = localPolicyDenial(config, toolName);
+  if (localDenial) return localDenial;
 
-  // --- Layer 2a: local policy check (source of truth for enforcement) ---
-  // /armor:yes writes the confirmed policy to dataDir/policy.json. If a
-  // local policy is present we evaluate here first. A local deny short-
-  // circuits the network hop and blocks the tool immediately; a local
-  // allow (or no local policy at all) falls through to the backend check
-  // so org-wide policy still applies.
-  const localPolicy = readActivePolicy(config.dataDir);
-  if (localPolicy) {
-    const localVerdict = evaluateLocalPolicy(localPolicy, toolName);
-    if (localVerdict.decision === "deny") {
-      writeLog(`DENY ${toolName} - ${localVerdict.reason}`);
-      return {
-        decision: "deny",
-        reason: localVerdict.reason,
-        systemMessage: `🛡️ ArmorGemini blocked ${toolName} (local policy)`
-      };
-    }
-  }
+  // --- Layer 1: intent-plan drift check (skipped in policy-only mode). Monitor
+  // still loads the bundle after a miss, because a rejected key must block. ---
+  const unplanned = planDenial(config, sessionId, toolName, denied);
+  if (unplanned && config.mode === "enforce") return unplanned;
 
-  // --- Layer 2b: the org's v2 policy bundle ---
+  // --- Layer 2: the org's v2 policy bundle ---
   const verdict = await decideBundle(config, { toolName, toolInput, cwd: payload?.cwd });
 
   if (verdict.fatal) {
     writeLog(`FATAL DENY ${toolName} - ${verdict.reason}`);
     return {
       decision: "deny",
+      blocksInMonitor: true,
       reason: verdict.reason,
       systemMessage: "🛡️ ArmorGemini fatal auth error"
     };
   }
 
+  if (unplanned) return unplanned;
+
   if (verdict.decision === "deny") {
-    writeLog(`DENY ${toolName} - ${verdict.reason}`);
+    writeLog(`${denied} ${toolName} - ${verdict.reason}`);
     return {
       decision: "deny",
       reason: verdict.reason,
