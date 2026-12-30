@@ -4,8 +4,9 @@
 // exposes register_intent_plan, and the engine denies any tool call that
 // isn't in the currently registered plan (drift check).
 //
-// Behavior remains fail-closed when the plugin isn't configured with an
-// ArmorIQ API key. Everything else is a tested-good default; env vars are
+// The mode is monitor unless ARMORGEMINI_MODE=enforce: only the user's local
+// policy and a rejected API key block. Enforce also blocks when the plugin
+// isn't configured with an ArmorIQ API key. Everything else is a tested-good default; env vars are
 // dev/CI escape hatches, not end-user surface.
 //
 // Credential resolution precedence (matches ArmorClaude / ArmorCodex):
@@ -105,10 +106,13 @@ export function loadConfig() {
 
   const dataDir = process.env.ARMORGEMINI_DATA_DIR || DEFAULT_DATA_DIR;
 
-  // Intent-plan enforcement is on by default in v0.3. Set
-  // ARMORGEMINI_INTENT_REQUIRED=false to fall back to policy-only mode
-  // (equivalent to v0.2 behavior) while an operator is migrating.
-  const intentRequired = envBoolean("ARMORGEMINI_INTENT_REQUIRED", true);
+  // Any value other than monitor enforces, so a typo never turns blocking off.
+  const requested = (process.env.ARMORGEMINI_MODE || "").trim().toLowerCase() || "monitor";
+  const mode = requested === "monitor" ? "monitor" : "enforce";
+
+  // Enforce requires a plan unless ARMORGEMINI_INTENT_REQUIRED=false (policy
+  // only). Monitor asks for no plan unless it is set to true.
+  const intentRequired = envBoolean("ARMORGEMINI_INTENT_REQUIRED", mode === "enforce");
 
   const planTtlSeconds = Number.parseInt(
     process.env.ARMORGEMINI_PLAN_TTL_SECONDS || "",
@@ -121,6 +125,7 @@ export function loadConfig() {
     timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS,
     orgId,
     dataDir,
+    mode,
     intentRequired,
     planTtlSeconds: Number.isFinite(planTtlSeconds) && planTtlSeconds > 0 ? planTtlSeconds : DEFAULT_PLAN_TTL_SECONDS,
     credentialSource: apiKey

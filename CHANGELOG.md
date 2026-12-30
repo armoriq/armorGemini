@@ -4,6 +4,11 @@ All notable changes to ArmorGemini are documented in this file. Dates are ISO YY
 
 ## Unreleased
 
+### Changed
+
+- **Monitor is the default mode.** `ARMORGEMINI_MODE` is new. In `monitor`, a call the org policy would block runs and is flagged in the session, no intent plan is asked for, and a plugin that is not signed in no longer blocks every tool. The local policy from `/armor:yes` and an API key ArmorIQ rejects still block. Set `ARMORGEMINI_MODE=enforce` to block as before.
+- The local policy is checked before the intent plan.
+
 ### Fixed
 
 - **Org-wide policy is enforced again.** `BeforeTool` called `POST /iap/enforce`, which the backend does not serve, so org policy never applied. It now fetches the org's v2 policy bundle from `GET /policy/bundles/current?agent=armorgemini` and decides each call locally with `@armoriq/policy-ir`, the same evaluator the backend and the other ArmorIQ plugins use. Rules on `args.command` and the `files.deny` list both apply, so an org policy can block `.env` reads and `curl`.
